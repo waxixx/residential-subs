@@ -1,0 +1,209 @@
+name: Build Carrier Subscriptions
+
+on:
+  schedule:
+    - cron: "23 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: carrier-subs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Build carrier subscription files
+        env:
+          EDGETUNNEL_SUB_URL: ${{ secrets.EDGETUNNEL_SUB_URL }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          import re
+          import time
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          SUB_URL = os.environ.get("EDGETUNNEL_SUB_URL", "").strip()
+          if not SUB_URL:
+              raise SystemExit("EDGETUNNEL_SUB_URL secret is not configured")
+
+          CARRIERS = {
+              "ct": {
+                  "label": "电信-住宅",
+                  "api": "https://cf.090227.xyz/ct?ips=6&port=443",
+                  "file": "sub-ct.txt",
+                  "fallback": [
+                      "172.66.0.172:443", "172.66.0.118:443", "172.66.1.250:443",
+                      "188.164.248.18:443", "188.164.248.143:443", "104.17.145.145:443",
+                  ],
+              },
+              "cu": {
+                  "label": "联通-住宅",
+                  "api": "https://cf.090227.xyz/cu?port=443",
+                  "file": "sub-cu.txt",
+                  "fallback": [
+                      "104.26.11.140:443", "104.26.14.111:443",
+                      "172.67.74.177:443", "172.67.67.89:443",
+                  ],
+              },
+              "cmcc": {
+                  "label": "移动-住宅",
+                  "api": "https://cf.090227.xyz/cmcc?ips=8&port=443",
+                  "file": "sub-cmcc.txt",
+                  "fallback": [
+                      "104.17.22.231:443", "104.17.125.98:443", "104.16.240.177:443",
+                      "104.19.34.37:443", "104.17.187.57:443", "104.19.149.171:443",
+                      "104.17.145.43:443", "104.18.33.121:443",
+                  ],
+              },
+          }
+
+          UA = "v2rayN/7.1"
+
+
+          def fetch(url, timeout=25, retries=4, backoff=3):
+              last_error = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+                      with urllib.request.urlopen(req, timeout=timeout) as response:
+                          return response.read()
+                  except Exception as exc:
+                      last_error = exc
+                      print(f"  attempt {attempt}/{retries} failed: {exc}", flush=True)
+                      if attempt < retries:
+                          time.sleep(backoff * attempt)
+              raise last_error
+
+
+          def parse_endpoints(raw, default_port="443"):
+              endpoints = []
+              for line in raw.decode("utf-8", "replace").splitlines():
+                  endpoint = line.split("#", 1)[0].strip()
+                  if not endpoint or "://" in endpoint:
+                      continue
+                  if endpoint.startswith("["):
+                      if "]:" not in endpoint:
+                          endpoint += ":" + default_port
+                  elif endpoint.count(":") == 0:
+                      endpoint += ":" + default_port
+                  elif endpoint.count(":") > 1:
+                      endpoint = "[" + endpoint + "]:" + default_port
+                  try:
+                      parsed = urllib.parse.urlsplit("//" + endpoint)
+                      if parsed.hostname and parsed.port:
+                          if endpoint not in endpoints:
+                              endpoints.append(endpoint)
+                  except Exception:
+                      continue
+              return endpoints
+
+
+          def decode_subscription(raw):
+              raw = raw.strip()
+              try:
+                  decoded = base64.b64decode(raw + b"=" * ((4 - len(raw) % 4) % 4)).decode("utf-8", "replace")
+              except Exception:
+                  decoded = raw.decode("utf-8", "replace")
+              lines = [line.strip() for line in decoded.splitlines() if line.strip().startswith("vless://")]
+              if not lines:
+                  raise RuntimeError("Subscription did not contain any vless:// nodes")
+              return lines
+
+
+          def unique_chain_nodes(lines):
+              unique = {}
+              for line in lines:
+                  parsed = urllib.parse.urlsplit(line)
+                  query = urllib.parse.parse_qs(parsed.query)
+                  path = (query.get("path") or [""])[0]
+                  key = path or parsed.query
+                  if key not in unique:
+                      unique[key] = line
+              return list(unique.values())
+
+
+          def replace_endpoint(line, endpoint):
+              match = re.match(r"^(vless://[^@]+@)([^?#]+)(.*)$", line, re.S)
+              if not match:
+                  raise RuntimeError("Unexpected VLESS URI format")
+              return match.group(1) + endpoint + match.group(3)
+
+
+          def main():
+              os.makedirs("public", exist_ok=True)
+              print("Fetching edgetunnel subscription...", flush=True)
+              lines = decode_subscription(fetch(SUB_URL, timeout=30, retries=5))
+              nodes = unique_chain_nodes(lines)
+              print(f"Fetched {len(lines)} nodes; {len(nodes)} unique SSTP chain paths", flush=True)
+
+              summary = []
+              for code, carrier in CARRIERS.items():
+                  print(f"Fetching {code} optimized endpoints...", flush=True)
+                  endpoints = []
+                  try:
+                      endpoints = parse_endpoints(fetch(carrier["api"], timeout=20, retries=3))
+                      print(f"  API returned {len(endpoints)} endpoints", flush=True)
+                  except Exception as exc:
+                      print(f"  API unavailable ({exc}); using built-in fallback", flush=True)
+                  if not endpoints:
+                      endpoints = list(carrier["fallback"])
+                  if not endpoints:
+                      raise RuntimeError(f"No endpoints available for {code}")
+
+                  generated = [replace_endpoint(line, endpoints[i % len(endpoints)]) for i, line in enumerate(nodes)]
+                  encoded = base64.b64encode(("\n".join(generated) + "\n").encode("utf-8")).decode("ascii") + "\n"
+                  with open(os.path.join("public", carrier["file"]), "w", encoding="utf-8", newline="\n") as handle:
+                      handle.write(encoded)
+                  print(f"  wrote public/{carrier['file']}: {len(generated)} nodes, {len(endpoints)} endpoints", flush=True)
+                  summary.append((code, carrier["label"], carrier["file"], len(generated), len(endpoints)))
+
+              generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+              rows = "\n".join(
+                  f'<li><b><a href="./{file}">{label}</a></b> — {nodes_count} 个节点（{endpoints_count} 个优选入口）</li>'
+                  for _, label, file, nodes_count, endpoints_count in summary
+              )
+              html = f"""<!doctype html>
+          <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>三网住宅订阅</title>
+          <style>body{{max-width:760px;margin:40px auto;padding:0 18px;font:16px/1.7 system-ui,sans-serif;color:#1f2937}}code{{background:#f3f4f6;padding:2px 5px;border-radius:4px}}li{{margin:8px 0}}.muted{{color:#6b7280;font-size:14px}}</style></head>
+          <body><h1>三网住宅订阅</h1><p>生成时间：{generated_at}</p><ul>{rows}</ul>
+          <p class="muted">v2rayN：订阅分组设置 → 添加 → 分别导入三个地址，备注可写 电信-住宅 / 联通-住宅 / 移动-住宅。切换运营商时点对应分组，再选正延迟节点。</p>
+          <p class="muted">节点来自你的 edgetunnel 订阅与各运营商优选接口；请勿公开分享本页面链接，节点凭证包含在订阅正文中。</p></body></html>
+          """
+              with open(os.path.join("public", "index.html"), "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(html)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
